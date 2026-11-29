@@ -1,5 +1,6 @@
 fastapi
 uvicorn
-curl_cffi
+curl_cffi==0.15.0
 cachetools
 python-dotenv
+tzdata==2026.6

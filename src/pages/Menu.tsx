@@ -15,6 +15,8 @@ function Menu() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [items, setItems] = useState<MenuItem[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [limitedService, setLimitedService] = useState(false);
   const [selectedHall, setSelectedHall] = useState("Stetson East");
   const [selectedPeriod, setSelectedPeriod] = useState("Breakfast");
   const [search, setSearch] = useState("");
@@ -66,6 +68,8 @@ function Menu() {
               category.items.map((item) => ({ ...item, station: category.name }))
           );
           setItems(allItems);
+          setNotice(data.message ?? null);
+          setLimitedService(data.limited_service === true);
         }
       } catch {
         if (!cancelled) setError("Couldn't load the menu.");
@@ -239,6 +243,12 @@ function Menu() {
 
         {logStatus && <p className="text-sm text-green-700 mb-4">{logStatus}</p>}
 
+        {limitedService && items.length > 0 && (
+          <p className="text-sm text-green-700 bg-green-50 border border-green-200 rounded-md px-4 py-2 mb-4">
+            Limited service today — this location is serving beverages only.
+          </p>
+        )}
+
         <input
           type="text"
           placeholder="Search food items..."
@@ -367,8 +377,8 @@ function Menu() {
             {filteredItems.length === 0 && items.length === 0 && (
               <EmptyState
                 icon={<UtensilsCrossed size={24} aria-hidden="true" />}
-                title="Nothing on the menu yet"
-                description={`${selectedHall} has no ${selectedPeriod.toLowerCase()} items listed right now. Try another meal period or dining hall.`}
+                title={notice ? "No menu available today" : "Nothing on the menu yet"}
+                description={notice ?? `${selectedHall} has no ${selectedPeriod.toLowerCase()} items listed right now. Try another meal period or dining hall.`}
               />
             )}
             {filteredItems.length === 0 && items.length > 0 && (

@@ -20,7 +20,7 @@ async def locations_route() -> Dict[str, List[str]]:
     return {"supported_locations": list(SUPPORTED_LOCATIONS.keys())}
 
 @router.get("/periods")
-async def periods_route(location_name: str) -> List[Dict[str, str]]:
+async def periods_route(location_name: str) -> List[Dict[str, Any]]:
     try:
         result = await get_periods(location_name)
         return result

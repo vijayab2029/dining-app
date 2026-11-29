@@ -1,45 +1,135 @@
+import logging
+import re
 from typing import Dict, List, Optional, Any
-from datetime import date
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from curl_cffi.requests import AsyncSession
 from pydantic import BaseModel, Field, ConfigDict
 from cachetools import TTLCache
 
-period_cache: TTLCache = TTLCache(maxsize=20, ttl=3600)
-menu_cache: TTLCache = TTLCache(maxsize = 15, ttl = 7200)
+period_cache: TTLCache = TTLCache(maxsize=20, ttl=300)
+menu_cache: TTLCache = TTLCache(maxsize = 15, ttl = 300)
+no_menu_cache: TTLCache = TTLCache(maxsize = 30, ttl = 600)
 
+# A menu is treated as degenerate (placeholder data, e.g. a closed hall) only when
+# it is large enough to judge AND almost everything in it is a repeat.
+DEGENERATE_MIN_ITEMS: int = 20
+DEGENERATE_MAX_UNIQUE: int = 5
+DEGENERATE_MAX_UNIQUE_RATIO: float = 0.2
+
+# A menu is flagged limited_service when at least this share of its items (and at
+# least LIMITED_SERVICE_MIN_ITEMS of them) are beverages. Deliberately conservative so
+# a normal menu that merely includes a coffee station never triggers it.
+LIMITED_SERVICE_RATIO: float = 0.9
+LIMITED_SERVICE_MIN_ITEMS: int = 5
+BEVERAGE_PATTERN = re.compile(
+    r"starbucks|coffee|espresso|latte|macchiato|mocha|cappuccino|americano|"
+    r"refresher|lemonade|\btea\b|hot chocolate|steamed milk|cold milk|"
+    r"cortado|flat white|\broast\b|misto|creme|\bjuice\b|chai|matcha|"
+    r"frappuccino|cold brew|mint majesty|\bdrink\b",
+    re.IGNORECASE,
+)
+
+# Public hall name -> phrase matched against live location names. Location ids are
+# never hardcoded: the provider rotates them, so they are resolved via get_location_id.
 SUPPORTED_LOCATIONS: Dict[str, str] = {
-    "stetson east": "586d05e4ee596f6e6c04b527",
-    "international village": "5f4f8a425e42ad17329be131",
-    "60 belvidere": "64ec985dc625af0a3b7ed795"
+    "stetson east": "stetson east",
+    "international village": "international village",
+    "60 belvidere": "60 belvidere",
 }
 
 BASE_URL: str = "https://apiv4.dineoncampus.com/locations/"
+LOCATIONS_URL: str = (
+    "https://apiv4.dineoncampus.com/sites/5751fd2b90975b60e048929a/"
+    "locations-public?for_menus=true&locale=en"
+)
+LOCATION_MAP_KEY: str = "live"
+location_cache: TTLCache = TTLCache(maxsize=1, ttl=3600)
 
 # The API serves the coffee-only menu unless these browser fetch headers are present.
 FETCH_HEADERS: Dict[str, str] = {
+    "Origin": "https://new.dineoncampus.com",
+    "Referer": "https://new.dineoncampus.com/",
+    "Accept-Language": "en-US,en;q=0.9",
     "sec-fetch-dest": "empty",
     "sec-fetch-mode": "cors",
     "sec-fetch-site": "same-site",
 }
 
+REQUEST_TIMEOUT_SECONDS: int = 15
+CAMPUS_TZ = ZoneInfo("America/New_York")
+logger = logging.getLogger("dining.upstream")
+
+def today() -> str:
+    return datetime.now(CAMPUS_TZ).date().isoformat()
+
 async def fetch(url: str) -> Dict[str, Any]:
     async with AsyncSession(impersonate="chrome") as session:
-        response = await session.get(url, headers=FETCH_HEADERS)
+        response = await session.get(url, headers=FETCH_HEADERS, timeout=REQUEST_TIMEOUT_SECONDS)
+        if not response.ok:
+            logger.error(
+                "upstream non-2xx url=%s status=%s server=%s cf-ray=%s cf-mitigated=%s body=%r",
+                url,
+                response.status_code,
+                response.headers.get("server"),
+                response.headers.get("cf-ray"),
+                response.headers.get("cf-mitigated"),
+                response.text[:300],
+            )
         response.raise_for_status()
         data = response.json()
         return data
     
+def _collect_locations(node: Any, found: Dict[str, str]) -> None:
+    if isinstance(node, dict):
+        name, loc_id = node.get("name"), node.get("id")
+        if isinstance(name, str) and isinstance(loc_id, str) and len(loc_id) == 24:
+            found.setdefault(" ".join(name.lower().split()), loc_id)
+        for value in node.values():
+            _collect_locations(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _collect_locations(value, found)
+
+async def get_location_map() -> Dict[str, str]:
+    if LOCATION_MAP_KEY in location_cache:
+        return location_cache[LOCATION_MAP_KEY]
+    found: Dict[str, str] = {}
+    _collect_locations(await fetch(LOCATIONS_URL), found)
+    if found:
+        location_cache[LOCATION_MAP_KEY] = found
+    return found
+
+async def get_location_id(location_name: str) -> Optional[str]:
+    """Resolve a hall name to its current provider id, or None if it has no live match.
+
+    Matching is case-insensitive and tolerant: "60 belvidere" matches
+    "Campus Roots at 60 Belvidere". Raises KeyError for unsupported halls.
+    """
+    phrase = SUPPORTED_LOCATIONS[location_name]
+    live = await get_location_map()
+    if phrase in live:
+        return live[phrase]
+    for live_name, loc_id in live.items():
+        if phrase in live_name:
+            return loc_id
+    return None
+
 async def get_periods(location_name: str) -> List[Dict[str, str]]:
-    location_id = SUPPORTED_LOCATIONS[location_name]
-    url = f"{BASE_URL}{location_id}/periods/?date={str(date.today())}"
+    location_id = await get_location_id(location_name)
+    if location_id is None:
+        return []
+    url = f"{BASE_URL}{location_id}/periods/?date={today()}"
     
-    cache_key = f"periods-{location_id}-{str(date.today())}"
+    cache_key = f"periods-{location_id}-{today()}"
     if cache_key in period_cache:
         return period_cache[cache_key]
 
     data = await fetch(url)
     periods = data.get("periods", [])
-    period_cache[cache_key] = periods
+    if periods:
+        # Don't cache an empty list; a closed hall is re-checked via no_menu_cache.
+        period_cache[cache_key] = periods
     return periods
 
 async def get_period_id_by_name(location_name: str, period_name: str):
@@ -86,6 +176,8 @@ class Category(BaseModel):
 
 class Menu(BaseModel):
     categories: list[Category]
+    message: str | None = None
+    limited_service: bool = False
 
 def parse_valuenumeric(value: str) -> float | None:
     try:
@@ -139,24 +231,64 @@ def parse_menu(raw_menu: dict[str, Any]) -> Menu:
     )
 
 async def fetch_menu(location_name: str, period_name: str) -> Menu:
-    location_id = SUPPORTED_LOCATIONS[location_name]
+    location_id = await get_location_id(location_name)
+    if location_id is None:
+        return Menu(categories=[])
     period_id = await get_period_id_by_name(location_name, period_name)
-    url = f"{BASE_URL}{location_id}/menu?date={str(date.today())}&period={period_id}"
+    if period_id is None:
+        # The period list no longer contains this name (e.g. after a cache refresh).
+        return Menu(categories=[])
+    url = f"{BASE_URL}{location_id}/menu?date={today()}&period={period_id}"
     return parse_menu(await fetch(url))
 
+def is_degenerate_menu(menu: Menu) -> bool:
+    names = [item.name for category in menu.categories for item in category.items]
+    total = len(names)
+    if total < DEGENERATE_MIN_ITEMS:
+        return False
+    unique = len(set(names))
+    return unique <= DEGENERATE_MAX_UNIQUE and unique / total <= DEGENERATE_MAX_UNIQUE_RATIO
+
+def is_limited_service(menu: Menu) -> bool:
+    names = [item.name for category in menu.categories for item in category.items]
+    if len(names) < LIMITED_SERVICE_MIN_ITEMS:
+        return False
+    beverages = sum(1 for name in names if BEVERAGE_PATTERN.search(name))
+    return beverages / len(names) >= LIMITED_SERVICE_RATIO
+
+def no_menu(location_name: str, period_name: str, cache_key: str) -> Menu:
+    result = Menu(
+        categories=[],
+        message=f"No menu available for {location_name.title()} {period_name} today",
+    )
+    no_menu_cache[cache_key] = result
+    return result
+
 async def get_menu(location_name: str, period_name: str) -> Menu:
-    location_id = SUPPORTED_LOCATIONS[location_name]
-    cache_key = f"menu-{location_id}-{period_name}-{str(date.today())}"
+    location_id = await get_location_id(location_name)
+    if location_id is None:
+        return no_menu(location_name, period_name, f"menu-unresolved-{location_name}-{period_name}")
+    cache_key = f"menu-{location_id}-{period_name}-{today()}"
     
     if cache_key in menu_cache:
         return menu_cache[cache_key]
+    if cache_key in no_menu_cache:
+        return no_menu_cache[cache_key]
+
+    periods = await get_periods(location_name)
+    if not any(period.get("name") == period_name for period in periods):
+        return no_menu(location_name, period_name, cache_key)
 
     menu = await fetch_menu(location_name, period_name)
     if not menu.categories:
         # Period IDs may have changed since they were cached; refetch once.
-        period_cache.pop(f"periods-{location_id}-{str(date.today())}", None)
+        period_cache.pop(f"periods-{location_id}-{today()}", None)
         menu = await fetch_menu(location_name, period_name)
 
-    if menu.categories:
-        menu_cache[cache_key] = menu
+    if not menu.categories or is_degenerate_menu(menu):
+        return no_menu(location_name, period_name, cache_key)
+
+    # Beverage-only menus are real data: flag them, never hide the items.
+    menu.limited_service = is_limited_service(menu)
+    menu_cache[cache_key] = menu
     return menu
