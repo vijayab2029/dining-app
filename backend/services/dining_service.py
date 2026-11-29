@@ -1,4 +1,5 @@
 import logging
+import os
 import re
 from typing import Dict, List, Optional, Any
 from datetime import datetime
@@ -8,8 +9,6 @@ from pydantic import BaseModel, Field, ConfigDict
 from cachetools import TTLCache
 
 period_cache: TTLCache = TTLCache(maxsize=20, ttl=300)
-menu_cache: TTLCache = TTLCache(maxsize = 15, ttl = 300)
-no_menu_cache: TTLCache = TTLCache(maxsize = 30, ttl = 600)
 
 # A menu is treated as degenerate (placeholder data, e.g. a closed hall) only when
 # it is large enough to judge AND almost everything in it is a repeat.
@@ -128,7 +127,7 @@ async def get_periods(location_name: str) -> List[Dict[str, str]]:
     data = await fetch(url)
     periods = data.get("periods", [])
     if periods:
-        # Don't cache an empty list; a closed hall is re-checked via no_menu_cache.
+        # Don't cache an empty list, so a closed hall is re-checked next time.
         period_cache[cache_key] = periods
     return periods
 
@@ -256,39 +255,67 @@ def is_limited_service(menu: Menu) -> bool:
     beverages = sum(1 for name in names if BEVERAGE_PATTERN.search(name))
     return beverages / len(names) >= LIMITED_SERVICE_RATIO
 
-def no_menu(location_name: str, period_name: str, cache_key: str) -> Menu:
-    result = Menu(
-        categories=[],
-        message=f"No menu available for {location_name.title()} {period_name} today",
-    )
-    no_menu_cache[cache_key] = result
-    return result
+# --- Request path: serve from Supabase -------------------------------------------
+# The provider blocks datacenter IPs, so the request path never calls it. Menus are
+# written to cached_menus by scripts/sync_menus.py and read here with the public
+# (publishable/anon) key; RLS allows SELECT only.
+
+CACHED_MENUS_TABLE: str = "cached_menus"
+PERIOD_ORDER: List[str] = ["Breakfast", "Lunch", "Dinner"]
+
+class MenuStoreError(Exception):
+    """Supabase is unreachable, misconfigured, or returned an error."""
+
+def no_menu() -> Menu:
+    return Menu(categories=[], message="Menu not available — please refresh today's data.")
+
+async def query_cached_menus(params: Dict[str, str]) -> List[Dict[str, Any]]:
+    url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    key = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+    if not url or not key:
+        raise MenuStoreError("SUPABASE_URL or SUPABASE_PUBLISHABLE_KEY is not set")
+    try:
+        async with AsyncSession() as session:
+            response = await session.get(
+                f"{url}/rest/v1/{CACHED_MENUS_TABLE}",
+                params=params,
+                headers={"apikey": key, "Authorization": f"Bearer {key}"},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+    except Exception as e:
+        raise MenuStoreError(f"request failed: {type(e).__name__}: {e}") from e
+    if not response.ok:
+        raise MenuStoreError(f"status={response.status_code} body={response.text[:300]!r}")
+    return response.json()
 
 async def get_menu(location_name: str, period_name: str) -> Menu:
-    location_id = await get_location_id(location_name)
-    if location_id is None:
-        return no_menu(location_name, period_name, f"menu-unresolved-{location_name}-{period_name}")
-    cache_key = f"menu-{location_id}-{period_name}-{today()}"
-    
-    if cache_key in menu_cache:
-        return menu_cache[cache_key]
-    if cache_key in no_menu_cache:
-        return no_menu_cache[cache_key]
-
-    periods = await get_periods(location_name)
-    if not any(period.get("name") == period_name for period in periods):
-        return no_menu(location_name, period_name, cache_key)
-
-    menu = await fetch_menu(location_name, period_name)
+    """Today's menu (America/New_York) from cached_menus. Raises KeyError for unsupported halls."""
+    SUPPORTED_LOCATIONS[location_name]
+    rows = await query_cached_menus({
+        "select": "payload",
+        "location_name": f"eq.{location_name}",
+        "period_name": f"eq.{period_name}",
+        "menu_date": f"eq.{today()}",
+        "limit": "1",
+    })
+    if not rows:
+        return no_menu()
+    menu = Menu.model_validate(rows[0]["payload"])
     if not menu.categories:
-        # Period IDs may have changed since they were cached; refetch once.
-        period_cache.pop(f"periods-{location_id}-{today()}", None)
-        menu = await fetch_menu(location_name, period_name)
-
-    if not menu.categories or is_degenerate_menu(menu):
-        return no_menu(location_name, period_name, cache_key)
-
+        return no_menu()
+    menu.message = None
     # Beverage-only menus are real data: flag them, never hide the items.
     menu.limited_service = is_limited_service(menu)
-    menu_cache[cache_key] = menu
     return menu
+
+async def get_cached_periods(location_name: str) -> List[Dict[str, str]]:
+    """Periods with a cached menu for today, in meal order. Raises KeyError for unsupported halls."""
+    SUPPORTED_LOCATIONS[location_name]
+    rows = await query_cached_menus({
+        "select": "period_name",
+        "location_name": f"eq.{location_name}",
+        "menu_date": f"eq.{today()}",
+    })
+    names = {row["period_name"] for row in rows}
+    ordered = [p for p in PERIOD_ORDER if p in names] + sorted(names - set(PERIOD_ORDER))
+    return [{"name": name} for name in ordered]

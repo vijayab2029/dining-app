@@ -1,7 +1,12 @@
 import os
+from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from routers import menu
+
+# Local dev: pick up SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY from the repo-root .env.
+# On Vercel there is no .env and the project env vars are used.
+load_dotenv()
 
 app = FastAPI()
 
