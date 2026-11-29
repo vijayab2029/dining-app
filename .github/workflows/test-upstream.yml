@@ -1,0 +1,56 @@
+name: Test upstream reachability
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install curl_cffi
+        run: pip install curl_cffi==0.15.0
+
+      - name: Probe Dine On Campus API
+        shell: python
+        run: |
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          from curl_cffi import requests
+
+          HEADERS = {
+              "Accept": "application/json, text/plain, */*",
+              "Accept-Language": "en-US",
+              "Origin": "https://nudining.com",
+              "Referer": "https://nudining.com/",
+          }
+
+          today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+          calls = [
+              (
+                  "locations-public",
+                  "https://apiv4.dineoncampus.com/sites/5751fd2b90975b60e048929a/locations-public?for_menus=true&locale=en",
+              ),
+              (
+                  "Stetson East periods",
+                  f"https://apiv4.dineoncampus.com/locations/586d05e4ee596f6e6c04b527/periods/?date={today}",
+              ),
+          ]
+
+          for name, url in calls:
+              print(f"=== {name} ===")
+              print(f"URL: {url}")
+              try:
+                  r = requests.get(url, headers=HEADERS, impersonate="chrome", timeout=30)
+                  print(f"STATUS: {r.status_code}")
+                  print(f"server={r.headers.get('server')} cf-ray={r.headers.get('cf-ray')} cf-mitigated={r.headers.get('cf-mitigated')}")
+                  print(f"BODY[:200]: {r.text[:200]}")
+              except Exception as e:
+                  print(f"STATUS: ERROR ({type(e).__name__}: {e})")
+              print()
